@@ -5,7 +5,7 @@ from .interface import run, run_async, \
                         get_role_list, get_role_argspec, \
                         get_inventory, \
                         get_ansible_config     # noqa
-from .exceptions import AnsibleRunnerException, ConfigurationError, CallbackError # noqa
+from .exceptions import AnsibleRunnerException, ConfigurationError, CallbackError, EventArchiveError # noqa
 from .runner_config import RunnerConfig # noqa
 from .runner import Runner # noqa
 

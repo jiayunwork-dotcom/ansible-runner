@@ -156,14 +156,120 @@ will return an open file handle containing the ``stderr`` of the **Ansible** pro
 
 :attr:`ansible_runner.runner.Runner.events` is a ``generator`` that will return the :ref:`Playbook and Host Events<artifactevents>` as Python ``dict`` objects.
 
+Events are read from the formal per-event JSON files (named
+``<counter>-<uuid>.json``) that Runner atomically publishes into the
+``job_events`` subdirectory of the artifact directory.  Temporary files
+(``*.tmp``) and the callback partial handoff files (``*-partial.json``) are
+never read, and a missing ``event_handler`` return value only means that the
+event has no file; gaps in ``counter`` values are therefore expected.
+
+Every access of ``Runner.events`` returns a **fresh, independent iterator**
+that starts at the beginning of this job and keeps its own delivery cursor.
+An iterator reads and parses one file at a time and yields the dictionary
+directly; event contents are never buffered all at once.  This means readers
+that start at different times, iterate in parallel, close early (for example
+with ``break`` or ``generator.close()``) or mutate the dictionaries they
+receive cannot affect each other or the on-disk archive.
+
+Reliable asynchronous consumption
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With :func:`ansible_runner.interface.run_async` and
+:func:`ansible_runner.interface.run_command_async` the Runner is returned
+immediately while the worker thread is still starting.  It is safe to begin
+iterating ``Runner.events`` right away:
+
+* while the job is being prepared or is running and no complete event file
+  exists yet (including before the ``job_events`` directory has been
+  created), the iterator waits instead of ending;
+* as soon as a formal event file is published it is delivered in
+  ``counter`` ascending order, without waiting for the job to finish;
+* when the job ends normally -- success, a canceled run, a timeout or a
+  non-zero command exit code -- the final batch is drained and the iterator
+  then finishes;
+* if the worker thread exits because of an unhandled exception at any step,
+  if writing a formal event file raises ``OSError``, or if a formal file is
+  unreadable or contains invalid JSON, the iterator first delivers every
+  event that was completely archived and then raises
+  :class:`ansible_runner.exceptions.EventArchiveError`.  The same exception
+  is raised when iteration starts only after the worker has already exited.
+
+.. code-block:: python
+
+    import ansible_runner
+    from ansible_runner.exceptions import EventArchiveError
+
+    thread, runner = ansible_runner.run_async(
+        private_data_dir='/tmp/demo',
+        playbook='test.yml',
+    )
+
+    # Starts from the first event even if this runs before job_events/ exists.
+    try:
+        for event in runner.events:
+            print(event['counter'], event['event'])
+    except EventArchiveError as exc:
+        # The archive is incomplete: inspect the chained cause (the worker
+        # exception or the archive I/O error) and the events already received.
+        print('event archive failed:', exc.__cause__)
+
+    thread.join()
+    print(runner.status, runner.rc)
+
+A self-contained ``run_command_async`` example that streams synthetic
+output (no Ansible installation required) looks like this:
+
+.. code-block:: python
+
+    import sys
+    import ansible_runner
+
+    code = (
+        "import time\n"
+        "for i in range(5):\n"
+        "    print(f'line {i}', flush=True)\n"
+        "    time.sleep(0.2)\n"
+    )
+    thread, runner = ansible_runner.run_command_async(
+        sys.executable, ['-c', code],
+        private_data_dir='/tmp/ar-async-demo',
+    )
+    for event in runner.events:
+        print(event['counter'], event['stdout'])
+    thread.join()
+
+Multiple threads may iterate the same Runner concurrently; each gets the
+full ordered archive.  If you need to inspect the events more than once,
+materialize one iterator into a list and reuse that list rather than relying
+on shared iterator state.
+
+Reading events from inside a callback
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The Runner's own callbacks (``event_handler``, plugins and
+``finished_callback``) execute on the job worker thread.  If such a callback
+iterates ``Runner.events`` (or calls ``Runner.host_events`` /
+``Runner.stats``, which iterate it internally), the iterator takes a
+**one-shot snapshot** of the formal files that were already complete when
+iteration started and stops immediately.  It never waits for new events, so a
+callback cannot deadlock waiting for the worker thread -- which is the thread
+responsible for writing the next event files.  The event currently being
+handled is written only after the handler returns, so it is not part of the
+snapshot.  Code running in a separate thread spawned by a callback is still
+treated as an external reader and follows the live-tailing rules above.
+
+When ``public_event_types`` is configured, the files consumed by
+``Runner.events`` are exactly the redacted public event files written by the
+gate, so the allowlist/redaction result is preserved for every reader.
+
 ``Runner.stats``
 ----------------
 
-:attr:`ansible_runner.runner.Runner.stats` is a property that will return the final ``playbook stats`` event from **Ansible** in the form of a Python ``dict``
+:attr:`ansible_runner.runner.Runner.stats` is a property that will return the final ``playbook stats`` event from **Ansible** in the form of a Python ``dict``.  It iterates ``Runner.events`` under the same waiting, snapshot and error rules.
 
 ``Runner.host_events``
 ----------------------
-:meth:`ansible_runner.runner.Runner.host_events` is a method that, given a hostname, will return a list of only **Ansible** event data executed on that Host.
+:meth:`ansible_runner.runner.Runner.host_events` is a method that, given a hostname, returns an iterator over only the **Ansible** event data executed on that Host.  It is a lazy filter over a fresh ``Runner.events`` iterator and therefore obeys the same per-reader rules described above.
 
 ``Runner.get_fact_cache``
 -------------------------

@@ -304,6 +304,7 @@ class OutputEventFilter:
         # When set, every event and every byte reaching a public outlet is
         # filtered through this gate; None preserves the historical behavior.
         self.public_event_gate = public_event_gate
+        self._closed = False
 
     def _public_payload(self, event_data: dict) -> tuple[dict, str | None]:
         '''
@@ -405,31 +406,39 @@ class OutputEventFilter:
                     self._buffer.write(remainder)
 
     def close(self) -> None:
-        value = self._buffer.getvalue()
-        if value:
-            # Any output still buffered belongs to an event that never
-            # received its closing frame; it must not be published as-is.
-            if self.public_event_gate is not None and self._current_event_data:
-                self.public_event_gate.mark_unclosed(self._current_event_data.get('uuid'))
-            event_data = self._emit_event(value)
-            if self.public_event_gate is not None:
-                safe_event, payload = self._public_payload(event_data)
-                if self.output_json:
-                    self._write_output(payload)
-                elif safe_event['stdout']:
-                    # The legacy close() path emits no text; mirror that for
-                    # empty redacted content while still masking real lines.
-                    line_ending = value[len(value.rstrip('\r\n')):]
-                    public_line = safe_event['stdout'] + line_ending
-                    if not self.suppress_ansible_output:
-                        sys.stdout.write(public_line)
-                    if self._handle:
-                        self._handle.write(public_line)
-                        self._handle.flush()
-            self._buffer = StringIO()
-        self._event_callback({'event': 'EOF'})
-        if self._handle:
-            self._handle.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            value = self._buffer.getvalue()
+            if value:
+                # Any output still buffered belongs to an event that never
+                # received its closing frame; it must not be published as-is.
+                if self.public_event_gate is not None and self._current_event_data:
+                    self.public_event_gate.mark_unclosed(self._current_event_data.get('uuid'))
+                event_data = self._emit_event(value)
+                if self.public_event_gate is not None:
+                    safe_event, payload = self._public_payload(event_data)
+                    if self.output_json:
+                        self._write_output(payload)
+                    elif safe_event['stdout']:
+                        # The legacy close() path emits no text; mirror that for
+                        # empty redacted content while still masking real lines.
+                        line_ending = value[len(value.rstrip('\r\n')):]
+                        public_line = safe_event['stdout'] + line_ending
+                        if not self.suppress_ansible_output:
+                            sys.stdout.write(public_line)
+                        if self._handle:
+                            self._handle.write(public_line)
+                            self._handle.flush()
+                self._buffer = StringIO()
+            self._event_callback({'event': 'EOF'})
+        finally:
+            # Always release the underlying artifact file, even if an event
+            # callback raised while flushing the final buffer; otherwise the
+            # worker thread's exceptional exit leaks an open FileIO.
+            if self._handle:
+                self._handle.close()
 
     def _emit_event(self,
                     buffered_stdout: str,

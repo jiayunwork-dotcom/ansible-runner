@@ -18,8 +18,9 @@ import pexpect
 import ansible_runner.plugins
 from ansible_runner.output import debug
 from ansible_runner.public_event_gate import PublicEventGate
+from ansible_runner.event_archive import EventArchive
 
-from .utils import OutputEventFilter, cleanup_artifact_dir, ensure_str, collect_new_events
+from .utils import OutputEventFilter, cleanup_artifact_dir, ensure_str
 from .exceptions import CallbackError, AnsibleRunnerException
 
 
@@ -57,6 +58,14 @@ class Runner:
         # run(), once the artifact directory exists.
         self.public_event_types = public_event_types
         self.public_event_gate = None
+
+        # Per-job coordinator for the on-disk event archive consumed by
+        # Runner.events / host_events / stats.  It tracks the worker thread
+        # lifecycle and archive write failures so concurrent readers can tail
+        # the archive safely and report EventArchiveError at the right time.
+        self._event_archive = EventArchive(
+            os.path.join(self.config.artifact_dir, 'job_events')
+        )
 
     def event_callback(self, event_data):
         '''
@@ -114,8 +123,16 @@ class Runner:
                     os.chmod(temporary_filename, stat.S_IRUSR | stat.S_IWUSR)
                     json.dump(safe_event_data, write_file)
                 os.rename(temporary_filename, full_filename)
-            except IOError as e:
+            except OSError as e:
                 debug(f"Failed writing event data: {e}")
+                # The archive is now incomplete for this job.  Keep the
+                # worker going (historical behavior) but let every reader
+                # that drains the complete files report EventArchiveError.
+                self._event_archive.record_write_error(e)
+            else:
+                # The formal file is visible and complete; wake live readers
+                # so events are delivered without a polling delay.
+                self._event_archive.notify_event_committed()
 
     def status_callback(self, status):
         self.status = status
@@ -130,7 +147,29 @@ class Runner:
     def run(self):
         '''
         Launch the Ansible task configured in self.config (A RunnerConfig object), returns once the
-        invocation is complete
+        invocation is complete.
+
+        The call (whether it runs on the calling thread for the synchronous
+        interfaces or on the worker thread created by ``run_async`` /
+        ``run_command_async``) is tracked by the :class:`EventArchive` so that
+        :attr:`events` readers can tell a still-preparing job from a job whose
+        archive has reached its final state, and can report
+        :class:`~ansible_runner.exceptions.EventArchiveError` if the worker
+        dies with an unhandled exception.
+        '''
+        self._event_archive.begin_run()
+        try:
+            result = self._run()
+        except BaseException as exc:
+            self._event_archive.fail_run(exc)
+            raise
+        self._event_archive.finish_run()
+        return result
+
+    def _run(self):
+        '''
+        Implementation of :meth:`run`; the archive lifecycle is managed by the
+        :meth:`run` wrapper.
         '''
 
         # pylint: disable=R1732
@@ -245,6 +284,16 @@ class Runner:
         try:
             return self._run_job(command, env, cwd, password_patterns, password_values, stdout_handle, stderr_handle)
         finally:
+            # _run_job closes the filters on its normal paths; closing here
+            # is a no-op thanks to the filters' closed flag and guarantees
+            # the artifact file handles are released when the worker unwinds
+            # with an unhandled exception (for example a failing callback).
+            for handle in (stdout_handle, stderr_handle):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception as exc:  # noqa: BLE001 - cleanup must not mask the job error
+                        logger.debug("Error closing output event filter: %s", exc)
             if self.public_event_gate is not None:
                 # The job-private handoff directory must never linger, even if
                 # the job was cancelled or raised.
@@ -507,28 +556,23 @@ class Runner:
                   "task_path": "/tmp/demo/project/test.yml:3"
                }
            }
+
+        Iteration reads the formal ``<counter>-<uuid>.json`` files from the
+        job's ``job_events`` directory in counter order.  A fresh cursor is
+        created for every access, so each iterator starts at the beginning of
+        this job and is fully independent of other readers.  While the job is
+        running, iteration waits for files that have not been written yet
+        (including before the directory exists) and yields each complete
+        event as soon as its file is atomically published; after the job ends
+        it drains the final batch and returns.  If the worker died with an
+        unhandled exception, an event-file write failed with ``OSError``, or
+        a formal file is unreadable/invalid JSON, the iterator raises
+        :class:`~ansible_runner.exceptions.EventArchiveError` after delivering
+        the complete events.  When iteration is started from the Runner's own
+        worker thread (for example inside an ``event_handler``), only the
+        files already complete at that moment are read as a one-shot snapshot.
         '''
-        # collection of all the events that were yielded
-        old_events = {}
-        event_path = os.path.join(self.config.artifact_dir, 'job_events')
-
-        # Wait for events dir to be created
-        now = datetime.datetime.now()
-        while not os.path.exists(event_path):
-            time.sleep(0.05)
-            wait_time = datetime.datetime.now() - now
-            if wait_time.total_seconds() > 60:
-                raise AnsibleRunnerException(f"events directory is missing: {event_path}")
-
-        while self.status == "running":
-            for event, old_evnts in collect_new_events(event_path, old_events):
-                old_events = old_evnts
-                yield event
-
-        # collect new events that were written after the playbook has finished
-        for event, old_evnts in collect_new_events(event_path, old_events):
-            old_events = old_evnts
-            yield event
+        return self._event_archive.iter_events()
 
     @property
     def stats(self):

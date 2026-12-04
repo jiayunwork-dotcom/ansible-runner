@@ -1,7 +1,11 @@
 import json
+import threading
+from pathlib import Path
+
 import pytest
 
 from ansible_runner import run, run_async
+from ansible_runner.exceptions import EventArchiveError
 
 
 @pytest.mark.test_all_runtimes
@@ -53,6 +57,110 @@ def test_basic_events(containerized, runtime, tmp_path, container_image, is_run_
 @pytest.mark.parametrize('containerized', [True, False])
 def test_async_events(containerized, runtime, tmp_path, container_image):
     test_basic_events(containerized, runtime, tmp_path, container_image, is_run_async=True, g_facts=True)
+
+
+def test_async_events_read_immediately_streams_full_job(tmp_path):
+    # Regression test for the early-termination race: run_async() returns
+    # while the worker is still starting; iterating Runner.events in the
+    # calling thread immediately must wait through preparation and deliver
+    # the complete archived job, not end with an empty/partial stream.
+    inventory = 'localhost ansible_connection=local ansible_python_interpreter="{{ ansible_playbook_python }}"'
+    playbook = [{'hosts': 'all', 'gather_facts': False, 'tasks': [
+        {'debug': {'msg': 'immediate async reader'}},
+        {'debug': {'msg': 'second task'}},
+    ]}]
+    run_args = {'private_data_dir': str(tmp_path),
+                'inventory': inventory,
+                'envvars': {"ANSIBLE_DEPRECATION_WARNINGS": "False",
+                            'ANSIBLE_PYTHON_INTERPRETER': 'auto_silent'},
+                'playbook': playbook}
+
+    thread, r = run_async(**run_args)
+
+    # Start reading on the calling thread before joining the worker.  The
+    # iterator tails the archive and only returns once the job is archived.
+    events = list(r.events)
+    thread.join(timeout=120)
+
+    assert not thread.is_alive()
+    assert r.rc == 0
+    names = [event['event'] for event in events]
+    non_verbose = [name for name in names if name != 'verbose']
+    assert non_verbose[0] == 'playbook_on_start'
+    assert 'playbook_on_play_start' in non_verbose
+    assert non_verbose.count('runner_on_ok') == 2
+    assert 'playbook_on_stats' in non_verbose
+
+    # Counter order and one delivered event per formal archive file.
+    assert [event['counter'] for event in events] == sorted(event['counter'] for event in events)
+    formal_files = [p for p in Path(r.config.artifact_dir, 'job_events').glob('[0-9]*.json')
+                    if '-partial' not in p.name and not p.name.endswith('.tmp')]
+    assert len(events) == len(formal_files)
+
+    stats = r.stats
+    assert stats is not None
+    assert stats['ok'].get('localhost') == 2
+
+    # A second reader started after the job finished still reads the whole
+    # job from the beginning, independently of the first iterator.
+    late_events = list(r.events)
+    assert [event['counter'] for event in late_events] == [event['counter'] for event in events]
+
+
+def test_async_events_concurrent_readers_and_callback_snapshot(tmp_path):
+    inventory = 'localhost ansible_connection=local ansible_python_interpreter="{{ ansible_playbook_python }}"'
+    playbook = [{'hosts': 'all', 'gather_facts': False, 'tasks': [{'debug': {'msg': 'concurrent readers'}}]}]
+    snapshots = []
+    snapshot_lock = threading.Lock()
+
+    def event_handler(event):
+        if event.get('event') == 'runner_on_ok':
+            # Re-entrant read on the worker thread must be a bounded snapshot.
+            snapshot = list(r.events)
+            with snapshot_lock:
+                snapshots.append([item['counter'] for item in snapshot])
+        return True
+
+    thread, r = run_async(
+        private_data_dir=str(tmp_path),
+        inventory=inventory,
+        envvars={"ANSIBLE_DEPRECATION_WARNINGS": "False",
+                 'ANSIBLE_PYTHON_INTERPRETER': 'auto_silent'},
+        playbook=playbook,
+        event_handler=event_handler,
+    )
+
+    outcomes = []
+    outcome_lock = threading.Lock()
+
+    def reader():
+        received = []
+        try:
+            for event in r.events:
+                received.append(event['counter'])
+        except EventArchiveError as exc:  # pragma: no cover - asserted below
+            received.append(exc)
+        with outcome_lock:
+            outcomes.append(received)
+
+    reader_threads = [threading.Thread(target=reader) for _ in range(2)]
+    for rt in reader_threads:
+        rt.start()
+    for rt in reader_threads:
+        rt.join(timeout=120)
+    thread.join(timeout=120)
+
+    assert not thread.is_alive()
+    assert r.status == 'successful'
+    assert len(outcomes) == 2
+    expected = [event['counter'] for event in list(r.events)]
+    assert outcomes[0] == outcomes[1] == expected
+    assert snapshots, 'the callback snapshot path was not exercised'
+    # The handler runs on the worker thread before the current event's file
+    # is written, so each snapshot is the contiguous committed prefix.
+    for snapshot in snapshots:
+        assert snapshot == list(range(1, len(snapshot) + 1))
+        assert len(snapshot) < len(expected)
 
 
 def test_basic_serializeable(tmp_path):

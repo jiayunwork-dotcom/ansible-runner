@@ -42,6 +42,26 @@ from ansible_runner.utils import (
 logging.getLogger('ansible-runner').addHandler(logging.NullHandler())
 
 
+def _run_async_worker(runner):
+    '''
+    Thread target for the ``*_async`` entry points.
+
+    ``Runner.run`` records any terminal failure in its event archive before
+    the exception propagates, so event readers can drain the complete files
+    and raise ``EventArchiveError``.  The exception is logged here instead of
+    escaping the background thread (which would otherwise surface as an
+    unhandled-thread exception), while the synchronous ``run`` /
+    ``run_command`` entry points keep propagating it to the caller.
+    '''
+    try:
+        runner.run()
+    except Exception as exc:
+        # Runner.run's wrapper already records the failure; this also covers
+        # any custom Runner.run override that bypasses the wrapper.
+        runner._event_archive.fail_run(exc)
+        logging.getLogger('ansible-runner').exception('Asynchronous Runner job terminated with an error')
+
+
 def init_runner(**kwargs):
     '''
     Initialize the Runner() instance
@@ -251,10 +271,19 @@ def run_async(**kwargs):
 
     This uses the same parameters as :py:func:`ansible_runner.interface.run`
 
+    The returned Runner's :attr:`~ansible_runner.runner.Runner.events`
+    iterator is safe to consume immediately: it waits through job
+    preparation, delivers fully archived events in counter order as they
+    are written and drains the final batch after cancellation, timeout,
+    failure or success.  Archive failures raise
+    :class:`ansible_runner.exceptions.EventArchiveError` after the complete
+    events have been delivered.  See :ref:`python_interface` for the full
+    asynchronous reading contract and examples.
+
     :returns: A tuple containing a :py:class:`threading.Thread` object and a :py:class:`ansible_runner.runner.Runner` object
     '''
     r = init_runner(**kwargs)
-    runner_thread = threading.Thread(target=r.run)
+    runner_thread = threading.Thread(target=_run_async_worker, args=(r,), name='ansible-runner')
     runner_thread.start()
     return runner_thread, r
 
@@ -355,10 +384,19 @@ def run_command_async(executable_cmd, cmdline_args=None, **kwargs):
 
     This uses the same parameters as :py:func:`ansible_runner.interface.run_command`
 
+    The returned Runner's :attr:`~ansible_runner.runner.Runner.events`
+    iterator is safe to consume immediately: it waits through job
+    preparation, delivers fully archived events in counter order as they
+    are written and drains the final batch after cancellation, timeout,
+    non-zero exit or success.  Archive failures raise
+    :class:`ansible_runner.exceptions.EventArchiveError` after the complete
+    events have been delivered.  See :ref:`python_interface` for the full
+    asynchronous reading contract and examples.
+
     :returns: A tuple containing a :py:class:`threading.Thread` object and a :py:class:`ansible_runner.runner.Runner` object
     '''
     r = init_command_config(executable_cmd, cmdline_args=cmdline_args, **kwargs)
-    runner_thread = threading.Thread(target=r.run)
+    runner_thread = threading.Thread(target=_run_async_worker, args=(r,), name='ansible-runner')
     runner_thread.start()
     return runner_thread, r
 

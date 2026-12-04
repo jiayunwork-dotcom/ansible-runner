@@ -12,6 +12,14 @@ Subpackages
 Submodules
 ----------
 
+ansible_runner.event\_archive module
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. automodule:: ansible_runner.event_archive
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
 ansible_runner.exceptions module
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
