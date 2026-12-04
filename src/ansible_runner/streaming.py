@@ -1,6 +1,7 @@
 from __future__ import annotations  # allow newer type syntax until 3.10 is our minimum
 
 import codecs
+import contextlib
 import json
 import os
 import stat
@@ -18,7 +19,29 @@ from ansible_runner.exceptions import ConfigurationError
 from ansible_runner.loader import ArtifactLoader
 import ansible_runner.plugins
 from ansible_runner.utils import register_for_cleanup
-from ansible_runner.utils.streaming import stream_dir, unstream_dir
+from ansible_runner.utils.streaming import (
+    stream_dir,
+    unstream_dir,
+    build_directory_archive,
+    stream_archive,
+    extract_archive,
+)
+from ansible_runner.streaming_auth import (
+    AUTH_FAILURE_PREFIX,
+    JOB_AUTH_KEY,
+    JOB_ID,
+    JOB_REPLAY_DB,
+    DuplicateJobId,
+    JobStreamAuthError,
+    ReplayLedger,
+    ReplayLedgerError,
+    build_auth_envelope,
+    parse_auth_envelope,
+    read_base64_archive,
+    read_json_record,
+    validate_stream_auth,
+    verify_auth_envelope,
+)
 
 
 class UUIDEncoder(json.JSONEncoder):
@@ -41,6 +64,18 @@ class Transmitter:
         if _output is None:
             _output = sys.stdout.buffer
         self._output = _output
+
+        # Validate the optional authenticated-transmit parameters before any
+        # stream is produced; raises ValueError for every invalid combination.
+        auth = validate_stream_auth('transmit', kwargs)
+        self._auth_key = auth.key if auth is not None else None
+        self._job_id = auth.job_id if auth is not None else None
+        if auth is not None:
+            # The shared secret and job number travel out-of-band / inside the
+            # authenticated envelope, never inside the plaintext kwargs record.
+            kwargs.pop(JOB_AUTH_KEY, None)
+            kwargs.pop(JOB_ID, None)
+
         self.private_data_dir = os.path.abspath(kwargs.pop('private_data_dir'))
         self.only_transmit_kwargs = kwargs.pop('only_transmit_kwargs', False)
         if 'keepalive_seconds' in kwargs:
@@ -52,6 +87,11 @@ class Transmitter:
         self.rc = None
 
     def run(self):
+        if self._auth_key is not None:
+            return self._run_authenticated()
+        return self._run_legacy()
+
+    def _run_legacy(self):
         self._output.write(
             json.dumps({'kwargs': self.kwargs}, cls=UUIDEncoder).encode('utf-8')
         )
@@ -64,6 +104,40 @@ class Transmitter:
         self._output.write(json.dumps({'eof': True}).encode('utf-8'))
         self._output.write(b'\n')
         self._output.flush()
+
+        return self.status, self.rc
+
+    def _run_authenticated(self):
+        # Build the exact directory package that will be sent and bind its
+        # digest to the authentication tag before writing any stream record.
+        archive_path, dir_size, dir_digest = build_directory_archive(self.private_data_dir)
+        try:
+            envelope = build_auth_envelope(
+                self._auth_key, self._job_id, self.kwargs, dir_digest, dir_size
+            )
+
+            # Record 1: authentication envelope (job id + bound digests + tag)
+            self._output.write(json.dumps(envelope, cls=UUIDEncoder).encode('utf-8'))
+            self._output.write(b'\n')
+            self._output.flush()
+
+            # Record 2: exactly one sender-parameters record
+            self._output.write(
+                json.dumps({'kwargs': self.kwargs}, cls=UUIDEncoder).encode('utf-8')
+            )
+            self._output.write(b'\n')
+            self._output.flush()
+
+            # Record 3: exactly one directory package (header + base64 payload)
+            stream_archive(archive_path, dir_size, self._output)
+
+            # Record 4: the complete end marker, with no job data after it
+            self._output.write(json.dumps({'eof': True}).encode('utf-8'))
+            self._output.write(b'\n')
+            self._output.flush()
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(archive_path)
 
         return self.status, self.rc
 
@@ -86,6 +160,20 @@ class Worker:
 
         self._input = _input
         self._output = _output
+
+        # Validate the optional authenticated-worker parameters; ValueError for
+        # a half-populated group, the transmit-only job_id, or bad values.
+        auth = validate_stream_auth('worker', kwargs)
+        self._auth_key: bytes | None = None
+        self._replay_db: str | None = None
+        self._replay_ledger: ReplayLedger | None = None
+        if auth is not None:
+            self._auth_key = auth.key
+            self._replay_db = auth.replay_db
+            self._replay_ledger = ReplayLedger(auth.replay_db)
+            # Auth material must never be forwarded into the nested local run.
+            kwargs.pop(JOB_AUTH_KEY, None)
+            kwargs.pop(JOB_REPLAY_DB, None)
 
         self.kwargs = kwargs
         self.job_kwargs = None
@@ -178,46 +266,157 @@ class Worker:
     def run(self):
         self._begin_keepalive()
         try:
-            while True:
-                try:
-                    line = self._input.readline()
-                    data = json.loads(line)
-                except (json.decoder.JSONDecodeError, IOError):
-                    self.status_handler({'status': 'error', 'job_explanation': 'Failed to JSON parse a line from transmit stream.'}, None)
-                    self.finished_callback(None)  # send eof line
-                    return self.status, self.rc
-
-                if 'kwargs' in data:
-                    self.job_kwargs = self.update_paths(data['kwargs'])
-                elif 'zipfile' in data:
-                    try:
-                        unstream_dir(self._input, data['zipfile'], self.private_data_dir)
-                    except Exception:
-                        self.status_handler({
-                            'status': 'error',
-                            'job_explanation': 'Failed to extract private data directory on worker.',
-                            'result_traceback': traceback.format_exc()
-                        }, None)
-                        self.finished_callback(None)  # send eof line
-                        return self.status, self.rc
-                elif 'eof' in data:
-                    break
-
-            self.kwargs.update(self.job_kwargs)
-            self.kwargs['quiet'] = True
-            self.kwargs['suppress_ansible_output'] = True
-            self.kwargs['private_data_dir'] = self.private_data_dir
-            self.kwargs['status_handler'] = self.status_handler
-            self.kwargs['event_handler'] = self.event_handler
-            self.kwargs['artifacts_handler'] = self.artifacts_handler
-            self.kwargs['finished_callback'] = self.finished_callback
-
-            r = ansible_runner.interface.run(**self.kwargs)
-            self.status, self.rc = r.status, r.rc
-
-            # FIXME: do cleanup on the tempdir
+            if self._auth_key is not None:
+                return self._run_authenticated()
+            return self._run_legacy()
         finally:
             self._end_keepalive()
+
+    def _emit_worker_error(self, job_explanation, include_traceback=False):
+        """Emit the historical worker error status followed by the eof marker."""
+        status_data = {'status': 'error', 'job_explanation': job_explanation}
+        if include_traceback:
+            status_data['result_traceback'] = traceback.format_exc()
+        self.status_handler(status_data, None)
+        self.finished_callback(None)  # send eof line
+        return self.status, self.rc
+
+    def _start_job_from_verified_kwargs(self, job_kwargs):
+        """Merge the stream-verified parameters and launch the job entry point."""
+        self.job_kwargs = self.update_paths(job_kwargs)
+        self.kwargs.update(self.job_kwargs)
+        self.kwargs['quiet'] = True
+        self.kwargs['suppress_ansible_output'] = True
+        self.kwargs['private_data_dir'] = self.private_data_dir
+        self.kwargs['status_handler'] = self.status_handler
+        self.kwargs['event_handler'] = self.event_handler
+        self.kwargs['artifacts_handler'] = self.artifacts_handler
+        self.kwargs['finished_callback'] = self.finished_callback
+
+        r = ansible_runner.interface.run(**self.kwargs)
+        self.status, self.rc = r.status, r.rc
+
+    def _run_legacy(self):
+        while True:
+            try:
+                line = self._input.readline()
+                data = json.loads(line)
+            except (json.decoder.JSONDecodeError, IOError):
+                return self._emit_worker_error('Failed to JSON parse a line from transmit stream.')
+
+            if 'kwargs' in data:
+                self.job_kwargs = self.update_paths(data['kwargs'])
+            elif 'zipfile' in data:
+                try:
+                    unstream_dir(self._input, data['zipfile'], self.private_data_dir)
+                except Exception:
+                    return self._emit_worker_error(
+                        'Failed to extract private data directory on worker.',
+                        include_traceback=True,
+                    )
+            elif 'eof' in data:
+                break
+
+        self._start_job_from_verified_kwargs(self.job_kwargs)
+
+        # FIXME: do cleanup on the tempdir
+
+        return self.status, self.rc
+
+    def _run_authenticated(self):
+        archive_path = None
+        try:
+            # --- Read and structurally validate the complete stream first. ---
+            # The stream is read sequentially so non-seekable inputs (pipes,
+            # sockets) work; nothing is written into private_data_dir yet.
+            envelope = parse_auth_envelope(read_json_record(self._input))
+
+            params_record = read_json_record(self._input)
+            if (
+                not isinstance(params_record, dict)
+                or set(params_record.keys()) != {'kwargs'}
+                or not isinstance(params_record['kwargs'], dict)
+            ):
+                raise JobStreamAuthError(
+                    f'{AUTH_FAILURE_PREFIX}: expected exactly one parameters record'
+                )
+            verified_params = params_record['kwargs']
+
+            zip_record = read_json_record(self._input)
+            if (
+                not isinstance(zip_record, dict)
+                or set(zip_record.keys()) != {'zipfile'}
+                or isinstance(zip_record['zipfile'], bool)
+                or not isinstance(zip_record['zipfile'], int)
+                or zip_record['zipfile'] < 0
+            ):
+                raise JobStreamAuthError(
+                    f'{AUTH_FAILURE_PREFIX}: expected exactly one directory package record'
+                )
+
+            archive_path, dir_size, dir_digest = read_base64_archive(
+                self._input, zip_record['zipfile']
+            )
+
+            eof_record = read_json_record(self._input)
+            if eof_record != {'eof': True}:
+                raise JobStreamAuthError(
+                    f'{AUTH_FAILURE_PREFIX}: stream must end with a complete {{"eof": true}} '
+                    'marker and no extra job data before it'
+                )
+
+            # --- Verify the tag binding job id, parameters and directory. ---
+            verify_auth_envelope(
+                self._auth_key, envelope, verified_params, dir_digest, dir_size
+            )
+
+            # --- Only a fully verified job consumes its job id. ---
+            # The ledger claim is atomic and persistent; a duplicate or any
+            # ledger I/O failure is reported like an authentication failure and
+            # must prevent extraction and job startup.
+            job_id = envelope['job_id']
+            try:
+                self._replay_ledger.claim(job_id)
+            except DuplicateJobId as exc:
+                return self._emit_worker_error(
+                    f'{AUTH_FAILURE_PREFIX}: {exc} (job id was already consumed by this ledger)'
+                )
+            except ReplayLedgerError as exc:
+                return self._emit_worker_error(
+                    f'{AUTH_FAILURE_PREFIX}: replay ledger failure: {exc}',
+                    include_traceback=True,
+                )
+
+            # --- The id is recorded; only now may private_data_dir be touched. ---
+            try:
+                os.makedirs(self.private_data_dir, exist_ok=True)
+                extract_archive(archive_path, self.private_data_dir)
+            except Exception:
+                # The job id stays consumed even if writing the directory fails.
+                return self._emit_worker_error(
+                    'Failed to extract authenticated private data directory on worker.',
+                    include_traceback=True,
+                )
+
+            try:
+                self._start_job_from_verified_kwargs(verified_params)
+            except Exception:
+                # The job id stays consumed even if launching the job entry raises.
+                return self._emit_worker_error(
+                    'Failed to start the authenticated job on worker.',
+                    include_traceback=True,
+                )
+        except JobStreamAuthError as exc:
+            return self._emit_worker_error(str(exc))
+        except Exception:
+            return self._emit_worker_error(
+                f'{AUTH_FAILURE_PREFIX}: rejected malformed authenticated job stream',
+                include_traceback=True,
+            )
+        finally:
+            if archive_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(archive_path)
 
         return self.status, self.rc
 

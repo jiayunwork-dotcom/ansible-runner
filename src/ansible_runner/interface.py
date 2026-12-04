@@ -31,6 +31,7 @@ from ansible_runner.config.ansible_cfg import AnsibleCfgConfig
 from ansible_runner.config.doc import DocConfig
 from ansible_runner.runner import Runner
 from ansible_runner.streaming import Transmitter, Worker, Processor
+from ansible_runner.streaming_auth import validate_stream_auth
 from ansible_runner.public_event_gate import validate_public_event_types
 from ansible_runner.utils import (
     dump_artifacts,
@@ -63,6 +64,11 @@ def init_runner(**kwargs):
 
         if logfile:
             output.set_logfile(logfile)
+
+    # Validate the optional authenticated-streaming parameters before
+    # dump_artifacts or any streamer object is constructed.  Passing none of
+    # the new parameters selects the original, unauthenticated behavior.
+    validate_stream_auth(kwargs.get('streamer'), kwargs)
 
     # If running via the transmit-worker-process method, we must only extract things as read-only
     # inside of one of these commands. That could be either transmit or worker.
@@ -202,6 +208,19 @@ def run(**kwargs):
     :param str streamer: Optionally invoke ansible-runner as one of the steps in the streaming pipeline
     :param io.FileIO _input: An optional file or file-like object for use as input in a streaming pipeline
     :param io.FileIO _output: An optional file or file-like object for use as output in a streaming pipeline
+    :param bytes job_auth_key: Shared secret (at least 32 bytes) used to authenticate an
+        authenticated transmit/worker stream.  Must be the same bytes on the transmit and
+        worker sides.  When any of the authentication parameters is supplied, both roles
+        must supply their complete parameter group; omitting all of them keeps the legacy
+        unauthenticated stream behavior.
+    :param str job_id: Non-empty job number for ``streamer="transmit"`` with
+        ``job_auth_key``.  The HMAC authenticates this id together with the sender
+        parameters and the sent directory package; a worker only starts a verified job id
+        once, and the id is rejected by the replay ledger on every later attempt.
+    :param str job_replay_db: Non-empty path to the persistent replay ledger for
+        ``streamer="worker"`` with ``job_auth_key``.  Consumed job ids are appended
+        atomically (with file locking) and survive worker restarts; concurrent workers
+        sharing one ledger can consume the same id at most once.
     :param Callable event_handler: An optional callback that will be invoked any time an event is received by Runner itself, return True to keep the event
     :param Callable cancel_callback: An optional callback that can inform runner to cancel (returning True) or not (returning False)
     :param Callable finished_callback: An optional callback that will be invoked at shutdown after process cleanup.

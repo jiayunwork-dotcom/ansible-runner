@@ -105,3 +105,99 @@ Python API
 Python code importing Ansible Runner can make use of these facilities by setting the ``streamer`` parameter to
 ``ansible_runner.interface.run``.  This parameter can be set to ``transmit``, ``worker`` or ``process`` to invoke
 each of the three stages.  Other parameters are as normal in the CLI.
+
+Authenticated and replay-protected jobs
+---------------------------------------
+
+By default the transmit stream is unauthenticated and a worker will execute any well-formed stream it receives.
+For deployments where the worker input comes from an untrusted transport, the transmit and worker stages can
+instead opt into an authenticated protocol using a shared secret.  When **none** of the new parameters is passed,
+Runner behaves exactly as before.
+
+The new parameters are two role-specific groups:
+
+- Transmit (the sending machine): ``job_auth_key`` and ``job_id``.
+- Worker (the executing machine): ``job_auth_key`` and ``job_replay_db``.
+
+``job_auth_key`` must be the same ``bytes`` value on both ends and at least 32 bytes long (for example
+``secrets.token_bytes(32)``).  ``job_id`` is a non-empty string numbering the job, and ``job_replay_db`` is a
+non-empty path to a persistent ledger file shared by the workers that may receive the same number.  Passing only
+half of a group, passing the other role's parameter (for example ``job_replay_db`` to ``streamer="transmit"``),
+or supplying an illegal value raises ``ValueError`` before any job starts.  Authenticated transmit cannot be
+combined with ``only_transmit_kwargs=True``, because the authentication tag binds the actual directory package
+that that flag would omit.
+
+The authenticated stream begins with an HMAC-SHA256 envelope (keyed with ``job_auth_key``) that binds the job
+id, the exact sender parameters and a SHA-256 digest of the exact directory package that is sent.  The stream
+then contains exactly one parameters record, one directory package and the complete ``{"eof": true}`` end marker;
+no extra job data may appear before the marker.  The worker reads the whole non-seekable stream (pipes and
+sockets work), verifies the tag and every bound digest, and only then creates or writes ``private_data_dir``.
+Any missing authentication, tag/digest mismatch, malformed framing or incomplete end marker makes the worker
+return the usual ``error`` status (with an eof marker on its output stream), never invoke the job entry point and
+leave ``private_data_dir`` untouched.
+
+A job number is consumed only after the complete stream has verified.  The worker atomically appends the
+verified ``job_id`` to ``job_replay_db`` (a JSON-lines ledger protected by an exclusive file lock); only after
+that record is durable does it extract the directory and start the job.  The ledger makes the "same number
+starts once" guarantee hold across worker restarts and across concurrent workers sharing one ledger: at most one
+delivery of a given ``job_id`` can consume it.  Duplicate numbers and any failure while opening or writing the
+ledger are reported as authentication failures.  A number that has been recorded is never returned to the pool -
+if extracting the directory or launching the job raises afterwards, the id stays consumed and later deliveries
+of the same number are rejected.
+
+Both ends must use the same key.  A minimal in-process example with file-like buffers (in real deployments the
+buffers are pipes, sockets or the Receptor work-command streams) looks like this:
+
+Sender (the machine holding the private data directory and the key):
+
+.. code-block:: python
+
+    import io
+    import secrets
+    import ansible_runner
+
+    key = secrets.token_bytes(32)  # share this out-of-band with the worker; both ends need the identical bytes
+    job_id = "job-2026-0001"
+
+    stream = io.BytesIO()
+    transmitter = ansible_runner.run(
+        streamer="transmit",
+        _output=stream,
+        private_data_dir="/path/to/sender/private_data_dir",
+        playbook="test.yml",
+        job_auth_key=key,
+        job_id=job_id,
+        # ...any other ansible_runner.run options, exactly as for an unauthenticated transmit...
+    )
+    # ``stream.getvalue()`` is the authenticated byte stream to deliver to the worker,
+    # e.g. written to a socket/pipe or handed to receptorctl.
+
+Receiver (the worker machine, with its own private data directory and the persistent ledger):
+
+.. code-block:: python
+
+    import io
+    import ansible_runner
+
+    worker = ansible_runner.run(
+        streamer="worker",
+        _input=io.BytesIO(stream_bytes),  # or sys.stdin.buffer / a socket makefile("rb")
+        _output=io.BytesIO(),              # or sys.stdout.buffer / a socket makefile("wb")
+        private_data_dir="/path/to/worker/private_data_dir",
+        job_auth_key=key,                  # the identical 32+ byte secret
+        job_replay_db="/var/lib/ansible-runner/job-replay.db",
+    )
+
+    if worker.status == "error":
+        # The first output line is the {"status": "error", ...} record; no job ran and
+        # private_data_dir was not modified for an authentication/replay rejection.
+        ...
+    else:
+        # The verified parameters and directory were extracted and the job ran.
+        ...
+
+With the CLI-style pipeline the same protection is available through the Python API above; the ordinary
+``ansible-runner transmit | ansible-runner worker | ansible-runner process`` pipeline remains supported unchanged
+when the authentication parameters are omitted.  The worker's result stream can still be fed to
+``ansible_runner.run(streamer="process", ...)`` exactly as in the unauthenticated flow.
+
