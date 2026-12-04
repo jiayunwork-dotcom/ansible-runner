@@ -8,6 +8,7 @@ from pprint import pprint
 import pytest
 
 from ansible_runner.utils import OutputEventFilter
+from ansible_runner.public_event_gate import PublicEventGate, REDACTION_MARKER
 
 MAX_WIDTH = 78
 EXAMPLE_UUID = '890773f5-fe6d-4091-8faf-bdc8021d65dd'
@@ -200,3 +201,117 @@ def test_verbose_line_buffering():
     assert len(events) == 6
 
     assert events[5]['event'] == 'EOF'
+
+
+@pytest.fixture
+def gate(tmp_path):
+    return PublicEventGate(('runner_on_ok',), str(tmp_path))
+
+
+class RecordingHandle(StringIO):
+    """StringIO that retains its text after the filter closes it."""
+
+    def __init__(self):
+        super().__init__()
+        self.captured = ''
+
+    def write(self, s):
+        self.captured += s
+        return super().write(s)
+
+
+def _allow_event(gate, uuid, event='runner_on_ok'):
+    with open(f'{gate.partial_dir}/{uuid}-partial.json', 'w') as f:
+        json.dump({'event': event, 'event_data': {'detail': 'public'}}, f)
+
+
+def test_redacted_frame_event_only_emits_markers(gate):
+    handle = RecordingHandle()
+    events = []
+    f = OutputEventFilter(handle, events.append, public_event_gate=gate)
+    # frame for an event whose partial details are missing -> always redacted
+    write_encoded_event_data(f, {'uuid': EXAMPLE_UUID})
+    f.write('secret output line one\nsecret output line two\n')
+    write_encoded_event_data(f, {})
+    f.close()
+
+    text = handle.captured
+    assert 'secret' not in text
+    assert text == f'{REDACTION_MARKER}\n{REDACTION_MARKER}\n'
+    # the frame event reached the callback carrying its original uuid; the
+    # publication decision itself is applied by Runner.event_callback via the
+    # gate, while the filter only ever wrote redacted text to its handle
+    frame_events = [e for e in events if e.get('uuid') == EXAMPLE_UUID]
+    assert len(frame_events) == 1
+    assert frame_events[0]['counter'] == 1
+
+
+def test_allowed_frame_event_keeps_original_text(gate):
+    _allow_event(gate, EXAMPLE_UUID)
+    handle = RecordingHandle()
+    f = OutputEventFilter(handle, lambda e: None, public_event_gate=gate)
+    write_encoded_event_data(f, {'uuid': EXAMPLE_UUID})
+    f.write('visible output\n')
+    write_encoded_event_data(f, {})
+    f.close()
+    assert handle.captured == 'visible output\n'
+
+
+def test_verbose_lines_outside_frames_are_redacted(gate):
+    handle = RecordingHandle()
+    f = OutputEventFilter(handle, lambda e: None, public_event_gate=gate)
+    f.write('a plain verbose line\n')
+    f.close()
+    assert handle.captured == f'{REDACTION_MARKER}\n'
+
+
+def test_redaction_is_chunk_independent(gate):
+    # build the encoded stream directly instead of writing to a handle
+    b64 = base64.b64encode(json.dumps({'uuid': EXAMPLE_UUID}).encode()).decode()
+    frame = '\x1b[K' + ''.join(
+        f'{b64[o:o + MAX_WIDTH]}\x1b[{len(b64[o:o + MAX_WIDTH])}D'
+        for o in range(0, len(b64), MAX_WIDTH)
+    ) + '\x1b[K'
+    stream = frame + 'secret line one\nsecret line two\n'
+
+    outputs = []
+    for chunk_size in (1, 3, 7, len(stream)):
+        handle = RecordingHandle()
+        f = OutputEventFilter(handle, lambda e: None, public_event_gate=gate)
+        for i in range(0, len(stream), chunk_size):
+            f.write(stream[i:i + chunk_size])
+        f.close()
+        outputs.append(handle.captured)
+    assert outputs == [f'{REDACTION_MARKER}\n{REDACTION_MARKER}\n'] * len(outputs)
+
+
+def test_json_mode_emits_redacted_json(gate):
+    handle = RecordingHandle()
+    f = OutputEventFilter(handle, lambda e: None, output_json=True, public_event_gate=gate)
+    write_encoded_event_data(f, {'uuid': EXAMPLE_UUID})
+    f.write('secret\n')
+    write_encoded_event_data(f, {})
+    f.close()
+    payload = json.loads(handle.captured)
+    assert payload['redacted'] is True
+    assert set(payload) == {'uuid', 'counter', 'start_line', 'end_line', 'redacted', 'stdout'}
+    assert 'secret' not in json.dumps(payload)
+
+
+def test_unclosed_event_at_close_is_redacted(gate):
+    handle = RecordingHandle()
+    f = OutputEventFilter(handle, lambda e: None, public_event_gate=gate)
+    # opening frame with no closing frame before close()
+    write_encoded_event_data(f, {'uuid': EXAMPLE_UUID})
+    f.write('orphan secret line\n')
+    f.close()
+    assert 'secret' not in handle.captured
+    assert handle.captured == f'{REDACTION_MARKER}\n'
+
+
+def test_no_gate_preserves_legacy_behavior():
+    handle = RecordingHandle()
+    f = OutputEventFilter(handle, lambda e: None)
+    f.write('plain legacy line\n')
+    f.close()
+    assert handle.captured == 'plain legacy line\n'

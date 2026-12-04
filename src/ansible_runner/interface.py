@@ -31,6 +31,7 @@ from ansible_runner.config.ansible_cfg import AnsibleCfgConfig
 from ansible_runner.config.doc import DocConfig
 from ansible_runner.runner import Runner
 from ansible_runner.streaming import Transmitter, Worker, Processor
+from ansible_runner.public_event_gate import validate_public_event_types
 from ansible_runner.utils import (
     dump_artifacts,
     check_isolation_executable_installed,
@@ -94,8 +95,18 @@ def init_runner(**kwargs):
         # will return None if we are not in the main thread
         cancel_callback = signal_handler()
     finished_callback = kwargs.pop('finished_callback', None)
+    public_event_types = kwargs.pop('public_event_types', None)
 
     streamer = kwargs.pop('streamer', None)
+    # Fail before any job starts when the redaction configuration is invalid.
+    # The settings file may still toggle process isolation on, so the final
+    # check is repeated after RunnerConfig.prepare() below.
+    validate_public_event_types(
+        public_event_types,
+        runner_mode=kwargs.get('runner_mode', 'pexpect'),
+        process_isolation=bool(kwargs.get('process_isolation', False)),
+        streamer=streamer,
+    )
     if streamer:
         if streamer == 'transmit':
             stream_transmitter = Transmitter(**kwargs)
@@ -125,12 +136,21 @@ def init_runner(**kwargs):
     rc = RunnerConfig(**kwargs)
     rc.prepare()
 
+    # process_isolation can also be enabled through env/settings; re-check
+    # against the prepared configuration before launching anything.
+    validate_public_event_types(
+        public_event_types,
+        runner_mode=rc.runner_mode,
+        process_isolation=bool(rc.process_isolation),
+    )
+
     return Runner(rc,
                   event_handler=event_callback_handler,
                   status_handler=status_callback_handler,
                   artifacts_handler=artifacts_handler,
                   cancel_callback=cancel_callback,
-                  finished_callback=finished_callback)
+                  finished_callback=finished_callback,
+                  public_event_types=public_event_types)
 
 
 def run(**kwargs):
@@ -206,6 +226,17 @@ def run(**kwargs):
     :param bool check_job_event_data: Check if job events data is completely generated. If event data is not completely generated and if
                                  value is set to 'True' it will raise 'AnsibleRunnerException' exception,
                                  if set to 'False' it log a debug message and continue execution. Default value is 'False'
+    :param list public_event_types: An optional allowlist of Ansible event names (for example
+        ``["playbook_on_stats", "runner_on_ok"]``) that may appear in the public outputs of the job.
+        When set, every other event - including ordinary output lines, events whose partial details
+        are missing or corrupted, and events still open when the job finishes - is redacted: only
+        ``uuid``, ``counter``, ``start_line``, ``end_line`` and a placeholder ``stdout`` (one
+        ``[redacted]`` line per original output line) remain, alongside ``redacted=True``. The same
+        decision is applied to the console, the ``stdout``/``stderr`` artifact files, event
+        callbacks, plugins and ``Runner.events``, in both text and JSON modes. Only supported for
+        local, non-isolated jobs using ``runner_mode="pexpect"``; an invalid combination raises
+        ``ValueError`` before the job starts. Pass ``None`` (or omit the parameter) to keep the
+        historical, unredacted behavior; an empty list redacts every event.
 
     :returns: A :py:class:`ansible_runner.runner.Runner` object, or a simple object containing ``rc`` if run remotely
     '''

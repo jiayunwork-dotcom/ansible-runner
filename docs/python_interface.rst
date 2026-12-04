@@ -176,6 +176,63 @@ will return an open file handle containing the ``stderr`` of the **Ansible** pro
 A function passed to ``__init__`` of :class:``Runner <ansible_runner.runner.Runner>``, this is invoked every time an Ansible event is received. You can use this to
 inspect/process/handle events as they come out of Ansible. This function should return ``True`` to keep the event, otherwise it will be discarded.
 
+Publishing only selected event types (``public_event_types``)
+--------------------------------------------------------------
+
+Some Runner jobs produce artifacts that are only safe to share when a subset of the Ansible event
+types are made public. Pass ``public_event_types`` to :meth:`ansible_runner.interface.run` or
+:meth:`ansible_runner.interface.run_async` with a list of allowed event names:
+
+.. code-block:: python
+
+  import ansible_runner
+
+  r = ansible_runner.run(
+      private_data_dir='/tmp/demo',
+      playbook='test.yml',
+      public_event_types=['playbook_on_stats', 'runner_on_ok'],
+  )
+
+When the allowlist is provided, an event is only published in full when the ``event`` recorded in
+the partial details for the event's output frame UUID is part of the list. Every other event is
+redacted. A redacted event keeps only ``uuid``, ``counter``, ``start_line`` and ``end_line``, adds
+``redacted=True`` and replaces its ``stdout`` with one ``[redacted]`` line for every line of the
+original output (an output without a trailing newline still counts as a line; empty output occupies
+no lines). Ordinary output without a frame, events whose partial details are missing or corrupted,
+and events that are still open when the job finishes are always redacted.
+
+The same decision applies to every public outlet - the console, the ``stdout`` and ``stderr``
+artifact files, event callbacks, plugins and ``Runner.events`` - in both text and JSON output modes.
+Existing output switches (for example ``quiet``, ``suppress_output_file`` and ``json_mode``) keep
+working. An event callback can still return a falsey value to keep an event out of the final event
+file, but mutating the object it receives never affects the other outlets, each of which gets its
+own copy.
+
+The Ansible callback plugin's job-internal handoff data is written to a private directory outside of
+the public artifact directory and removed when the job ends, so unapproved event details never appear
+in a public location - including half-written files - while the job runs or after it finishes.
+
+Redaction is only supported for local, non-isolated jobs that use ``runner_mode="pexpect"``. Passing
+an allowlist with ``runner_mode="subprocess"``, with process isolation enabled, or with a streaming
+(``streamer``) mode raises ``ValueError`` before the job starts. The value must be a list of
+non-empty strings; an empty list redacts every event. Omitting the parameter or explicitly passing
+``None`` leaves the historical, unredacted behavior unchanged. Parallel jobs each use their own
+allowlist.
+
+.. code-block:: python
+
+  # redact everything except the final playbook statistics
+  r = ansible_runner.run(private_data_dir='/tmp/demo', playbook='test.yml',
+                         public_event_types=['playbook_on_stats'])
+
+  # an empty list redacts every event
+  r = ansible_runner.run(private_data_dir='/tmp/demo', playbook='test.yml',
+                         public_event_types=[])
+
+  # None (or omitting the parameter) disables redaction
+  r = ansible_runner.run(private_data_dir='/tmp/demo', playbook='test.yml',
+                         public_event_types=None)
+
 ``Runner.cancel_callback``
 --------------------------
 

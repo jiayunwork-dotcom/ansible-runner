@@ -220,3 +220,81 @@ def test_no_ResourceWarning_error(rc, runner_mode):
     runner = Runner(config=rc)
     status, _ = runner.run()
     assert status == 'successful'
+
+
+def test_public_event_types_redacts_echo_output(rc):
+    rc.command = ['echo', 'super_secret_value']
+    runner = Runner(config=rc, public_event_types=['playbook_on_stats'])
+    status, exitcode = runner.run()
+    assert status == 'successful'
+    assert exitcode == 0
+
+    # every published event is redacted (echo output has no allowed frame event)
+    events = list(runner.events)
+    assert events
+    assert all(event.get('redacted') is True for event in events)
+    for event in events:
+        assert set(event) == {'uuid', 'counter', 'start_line', 'end_line',
+                              'redacted', 'stdout', 'runner_ident'}
+        assert 'super_secret_value' not in json.dumps(event)
+
+    stdout_path = Path(rc.artifact_dir) / 'stdout'
+    assert 'super_secret_value' not in stdout_path.read_text()
+    assert '[redacted]' in stdout_path.read_text()
+
+    # no partial handoff data or half-written files in the public tree
+    assert not list(Path(rc.artifact_dir).glob('job_events/*partial*'))
+    assert not list(Path(rc.artifact_dir).glob('job_events/*.tmp'))
+
+
+def test_public_event_types_empty_list_redacts_everything(rc):
+    rc.command = ['echo', 'super_secret_value']
+    runner = Runner(config=rc, public_event_types=[])
+    status, _ = runner.run()
+    assert status == 'successful'
+    events = list(runner.events)
+    assert events and all(event.get('redacted') is True for event in events)
+    assert 'super_secret_value' not in (Path(rc.artifact_dir) / 'stdout').read_text()
+
+
+def test_public_event_types_none_keeps_legacy_behavior(rc):
+    rc.command = ['echo', 'visible_value']
+    runner = Runner(config=rc)
+    assert runner.public_event_gate is None
+    status, _ = runner.run()
+    assert status == 'successful'
+    assert 'visible_value' in (Path(rc.artifact_dir) / 'stdout').read_text()
+    assert not any(event.get('redacted') for event in runner.events)
+
+
+def test_public_event_gate_cleaned_up_after_run(rc):
+    rc.command = ['echo', 'hello']
+    runner = Runner(config=rc, public_event_types=[])
+    runner.run()
+    assert runner.public_event_gate is not None
+    assert not os.path.exists(runner.public_event_gate.private_data_dir)
+
+
+def test_event_handler_mutation_does_not_leak_with_redaction(rc):
+    rc.command = ['echo', 'super_secret_value']
+    seen = []
+
+    def handler(event):
+        seen.append(event)
+        event['tampered'] = True
+        return True
+
+    runner = Runner(config=rc, public_event_types=[], event_handler=handler)
+    runner.run()
+    assert seen and all('tampered' in event for event in seen)
+    for path in Path(rc.artifact_dir).glob('job_events/*.json'):
+        written = json.loads(path.read_text())
+        assert 'tampered' not in written
+        assert 'super_secret_value' not in json.dumps(written)
+
+
+def test_event_handler_return_false_blocks_event_file_with_redaction(rc):
+    rc.command = ['echo', 'super_secret_value']
+    runner = Runner(config=rc, public_event_types=[], event_handler=lambda event: False)
+    runner.run()
+    assert not list(Path(rc.artifact_dir).glob('job_events/[0-9]*.json'))

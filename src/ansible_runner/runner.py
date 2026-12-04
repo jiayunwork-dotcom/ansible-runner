@@ -2,6 +2,7 @@ import os
 import stat
 import time
 import json
+import copy
 import errno
 import signal
 from subprocess import Popen, PIPE, CalledProcessError, TimeoutExpired, run as run_subprocess
@@ -16,6 +17,7 @@ import pexpect
 
 import ansible_runner.plugins
 from ansible_runner.output import debug
+from ansible_runner.public_event_gate import PublicEventGate
 
 from .utils import OutputEventFilter, cleanup_artifact_dir, ensure_str, collect_new_events
 from .exceptions import CallbackError, AnsibleRunnerException
@@ -27,7 +29,8 @@ logger = logging.getLogger('ansible-runner')
 class Runner:
 
     def __init__(self, config, cancel_callback=None, remove_partials=True, event_handler=None,
-                 artifacts_handler=None, finished_callback=None, status_handler=None):
+                 artifacts_handler=None, finished_callback=None, status_handler=None,
+                 public_event_types=None):
         self.config = config
         self.cancel_callback = cancel_callback
         self.event_handler = event_handler
@@ -50,52 +53,67 @@ class Runner:
         self.process_isolation = self.config.process_isolation if hasattr(self.config, 'process_isolation') else None
         self.process_isolation_path_actual = self.config.process_isolation_path_actual if hasattr(self.config, 'process_isolation_path_actual') else None
 
+        # A non-None allowlist enables redaction; the gate itself is created in
+        # run(), once the artifact directory exists.
+        self.public_event_types = public_event_types
+        self.public_event_gate = None
+
     def event_callback(self, event_data):
         '''
         Invoked for every Ansible event to collect stdout with the event data and store it for
         later use
         '''
         self.last_stdout_update = time.time()
-        if 'uuid' in event_data:
-            filename = f"{event_data['uuid']}-partial.json"
-            partial_filename = os.path.join(self.config.artifact_dir,
-                                            'job_events',
-                                            filename)
-            full_filename = os.path.join(self.config.artifact_dir,
-                                         'job_events',
-                                         f"{event_data['counter']}-{event_data['uuid']}.json"
-                                         )
+        if 'uuid' not in event_data:
+            return
+
+        partial_filename = os.path.join(self.config.artifact_dir,
+                                        'job_events',
+                                        f"{event_data['uuid']}-partial.json")
+        full_filename = os.path.join(self.config.artifact_dir,
+                                     'job_events',
+                                     f"{event_data['counter']}-{event_data['uuid']}.json"
+                                     )
+        if self.public_event_gate is not None:
+            # All publication decisions and partial-data handling live in
+            # the gate, which only returns redaction-safe copies.
+            safe_event_data = self.public_event_gate.merge_and_redact(event_data)
+        else:
             try:
-                event_data.update({'runner_ident': str(self.config.ident)})
-                try:
-                    with codecs.open(partial_filename, 'r', encoding='utf-8') as read_file:
-                        partial_event_data = json.load(read_file)
-                    event_data.update(partial_event_data)
-                    if self.remove_partials:
-                        os.remove(partial_filename)
-                except IOError as e:
-                    msg = "Failed to open ansible stdout callback plugin partial data" \
-                          f" file {partial_filename} with error {str(e)}"
-                    debug(msg)
-                    if self.config.check_job_event_data:
-                        raise AnsibleRunnerException(msg) from e
+                with codecs.open(partial_filename, 'r', encoding='utf-8') as read_file:
+                    partial_event_data = json.load(read_file)
+                event_data.update(partial_event_data)
+                if self.remove_partials:
+                    os.remove(partial_filename)
+            except IOError as e:
+                msg = "Failed to open ansible stdout callback plugin partial data" \
+                      f" file {partial_filename} with error {str(e)}"
+                debug(msg)
+                if self.config.check_job_event_data:
+                    raise AnsibleRunnerException(msg) from e
 
-                # prefer 'created' from partial data, but verbose events set time here
-                if 'created' not in event_data:
-                    event_data['created'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            # prefer 'created' from partial data, but verbose events set time here
+            if 'created' not in event_data:
+                event_data['created'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            safe_event_data = event_data
 
-                if self.event_handler is not None:
-                    should_write = self.event_handler(event_data)
-                else:
-                    should_write = True
-                for plugin in ansible_runner.plugins:
-                    ansible_runner.plugins[plugin].event_handler(self.config, event_data)
-                if should_write:
-                    temporary_filename = full_filename + '.tmp'
-                    with codecs.open(temporary_filename, 'w', encoding='utf-8') as write_file:
-                        os.chmod(temporary_filename, stat.S_IRUSR | stat.S_IWUSR)
-                        json.dump(event_data, write_file)
-                    os.rename(temporary_filename, full_filename)
+        safe_event_data.update({'runner_ident': str(self.config.ident)})
+
+        if self.event_handler is not None:
+            # Hand over an independent copy so user mutations can never
+            # leak into the artifact file, plugins or other outlets.
+            should_write = self.event_handler(copy.deepcopy(safe_event_data))
+        else:
+            should_write = True
+        for plugin in ansible_runner.plugins:
+            ansible_runner.plugins[plugin].event_handler(self.config, copy.deepcopy(safe_event_data))
+        if should_write:
+            try:
+                temporary_filename = full_filename + '.tmp'
+                with codecs.open(temporary_filename, 'w', encoding='utf-8') as write_file:
+                    os.chmod(temporary_filename, stat.S_IRUSR | stat.S_IWUSR)
+                    json.dump(safe_event_data, write_file)
+                os.rename(temporary_filename, full_filename)
             except IOError as e:
                 debug(f"Failed writing event data: {e}")
 
@@ -135,6 +153,19 @@ class Runner:
         if not os.path.exists(job_events_path):
             os.mkdir(job_events_path, 0o700)
 
+        if self.public_event_types is not None:
+            # The gate keeps the allowlist, the per-event decisions and the
+            # job-private handoff directory; one gate per Runner instance so
+            # parallel jobs never share state.
+            self.public_event_gate = PublicEventGate(
+                self.public_event_types,
+                self.config.artifact_dir,
+                remove_partials=self.remove_partials,
+            )
+            # Redirect the callback plugin's partial handoff data outside of
+            # the public artifact directory.
+            self.config.env['AWX_ISOLATED_DATA_DIR'] = self.public_event_gate.private_data_dir
+
         command = self.config.command
         with codecs.open(command_filename, 'w', encoding='utf-8') as f:
             os.chmod(command_filename, stat.S_IRUSR | stat.S_IWUSR)
@@ -162,8 +193,12 @@ class Runner:
             stdout_handle = None
             stderr_handle = None
 
-        stdout_handle = OutputEventFilter(stdout_handle, self.event_callback, suppress_ansible_output, output_json=self.config.json_mode)
-        stderr_handle = OutputEventFilter(stderr_handle, self.event_callback, suppress_ansible_output, output_json=self.config.json_mode)
+        stdout_handle = OutputEventFilter(stdout_handle, self.event_callback, suppress_ansible_output,
+                                          output_json=self.config.json_mode,
+                                          public_event_gate=self.public_event_gate)
+        stderr_handle = OutputEventFilter(stderr_handle, self.event_callback, suppress_ansible_output,
+                                          output_json=self.config.json_mode,
+                                          public_event_gate=self.public_event_gate)
 
         if self.runner_mode == 'pexpect' and not isinstance(self.config.expect_passwords, collections.OrderedDict):
             # We iterate over `expect_passwords.keys()` and
@@ -207,6 +242,15 @@ class Runner:
         self.status_callback('running')
         self.last_stdout_update = time.time()
 
+        try:
+            return self._run_job(command, env, cwd, password_patterns, password_values, stdout_handle, stderr_handle)
+        finally:
+            if self.public_event_gate is not None:
+                # The job-private handoff directory must never linger, even if
+                # the job was cancelled or raised.
+                self.public_event_gate.cleanup()
+
+    def _run_job(self, command, env, cwd, password_patterns, password_values, stdout_handle, stderr_handle):
         # The subprocess runner interface provides stdin/stdout/stderr with streaming capability
         # to the caller if input_fd/output_fd/error_fd is passed to config class.
         # Alsp, provides an workaround for known issue in pexpect for long running non-interactive process

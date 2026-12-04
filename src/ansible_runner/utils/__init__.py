@@ -289,7 +289,8 @@ class OutputEventFilter:
                  handle: StreamReaderWriter,
                  event_callback: Callable[[dict], None],
                  suppress_ansible_output: bool = False,
-                 output_json: bool = False
+                 output_json: bool = False,
+                 public_event_gate=None
                  ) -> None:
         self._event_callback = event_callback
         self._counter = 0
@@ -300,6 +301,35 @@ class OutputEventFilter:
         self._current_event_data: dict | None = None
         self.output_json = output_json
         self.suppress_ansible_output = suppress_ansible_output
+        # When set, every event and every byte reaching a public outlet is
+        # filtered through this gate; None preserves the historical behavior.
+        self.public_event_gate = public_event_gate
+
+    def _public_payload(self, event_data: dict) -> tuple[dict, str | None]:
+        '''
+        Apply the publication decision (if any) and return the event that is
+        safe to publish together with the text that represents its stdout.
+        '''
+        if self.public_event_gate is None:
+            return event_data, (event_data['stdout'] if 'stdout' in event_data else None)
+        if 'uuid' not in event_data:
+            # A frame with missing/corrupted details and no buffered output:
+            # there is nothing publishable, mirroring the legacy None payload.
+            return event_data, None
+        safe_event = self.public_event_gate.public_event(event_data)
+        if self.output_json:
+            return safe_event, json.dumps(safe_event)
+        return safe_event, safe_event.get('stdout')
+
+    def _write_output(self, payload: str | None) -> None:
+        if payload and payload != "{}":
+            if not self.suppress_ansible_output:
+                sys.stdout.write(payload)
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            if self._handle:
+                self._handle.write(payload + "\n")
+                self._handle.flush()
 
     def flush(self) -> None:
         if self._handle:
@@ -327,22 +357,12 @@ class OutputEventFilter:
             except ValueError:
                 event_data = {}
             event_data = self._emit_event(value[:match.start()], event_data)
-            if not self.output_json:
-                stdout_actual = event_data['stdout'] if 'stdout' in event_data else None
-            else:
-                stdout_actual = json.dumps(event_data)
+            _, stdout_actual = self._public_payload(event_data)
             remainder = value[match.end():]
             self._buffer = StringIO()
             self._buffer.write(remainder)
 
-            if stdout_actual and stdout_actual != "{}":
-                if not self.suppress_ansible_output:
-                    sys.stdout.write(stdout_actual)
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-                if self._handle:
-                    self._handle.write(stdout_actual + "\n")
-                    self._handle.flush()
+            self._write_output(stdout_actual)
 
             self._last_chunk = remainder
         else:
@@ -356,12 +376,29 @@ class OutputEventFilter:
                     remainder = lines.pop()
                 # emit all complete lines
                 for line in lines:
-                    self._emit_event(line)
-                    if not self.suppress_ansible_output:
-                        sys.stdout.write(line)
-                    if self._handle:
-                        self._handle.write(line)
-                        self._handle.flush()
+                    event_data = self._emit_event(line)
+                    if self.public_event_gate is not None:
+                        safe_event, payload = self._public_payload(event_data)
+                        if self.output_json:
+                            self._write_output(payload)
+                        else:
+                            # legacy line buffering writes each complete line
+                            # including its terminator. A redacted content line
+                            # becomes a marker plus the original terminator; a
+                            # blank original line keeps its bare terminator.
+                            line_ending = line[len(line.rstrip('\r\n')):]
+                            public_line = (safe_event['stdout'] + line_ending) if safe_event['stdout'] else line_ending
+                            if not self.suppress_ansible_output:
+                                sys.stdout.write(public_line)
+                            if self._handle:
+                                self._handle.write(public_line)
+                                self._handle.flush()
+                    else:
+                        if not self.suppress_ansible_output:
+                            sys.stdout.write(line)
+                        if self._handle:
+                            self._handle.write(line)
+                            self._handle.flush()
                 self._buffer = StringIO()
                 # put final partial line back on buffer
                 if remainder:
@@ -370,7 +407,25 @@ class OutputEventFilter:
     def close(self) -> None:
         value = self._buffer.getvalue()
         if value:
-            self._emit_event(value)
+            # Any output still buffered belongs to an event that never
+            # received its closing frame; it must not be published as-is.
+            if self.public_event_gate is not None and self._current_event_data:
+                self.public_event_gate.mark_unclosed(self._current_event_data.get('uuid'))
+            event_data = self._emit_event(value)
+            if self.public_event_gate is not None:
+                safe_event, payload = self._public_payload(event_data)
+                if self.output_json:
+                    self._write_output(payload)
+                elif safe_event['stdout']:
+                    # The legacy close() path emits no text; mirror that for
+                    # empty redacted content while still masking real lines.
+                    line_ending = value[len(value.rstrip('\r\n')):]
+                    public_line = safe_event['stdout'] + line_ending
+                    if not self.suppress_ansible_output:
+                        sys.stdout.write(public_line)
+                    if self._handle:
+                        self._handle.write(public_line)
+                        self._handle.flush()
             self._buffer = StringIO()
         self._event_callback({'event': 'EOF'})
         if self._handle:
